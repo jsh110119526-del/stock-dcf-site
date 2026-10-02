@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import "./globals.css";
+import "./result-spotlight.css";
 
 export const metadata: Metadata = {
   title: "估值研究所 | A股财报与DCF估值",

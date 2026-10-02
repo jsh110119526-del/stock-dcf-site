@@ -10,6 +10,7 @@ export type StockData = {
   code: string; name: string; market: string; industry: string;
   asOf: string; latestReport: string; latestNotice: string;
   price: number | null; quoteTime: string | null; shares: number | null;
+  sharesSource: "quote" | "share_capital" | null;
   years: FinancialYear[];
   latestBalance: { reportDate: string; cash: number; debt: number; minority: number };
   sourceUrls: { income: string; balance: string; cashflow: string; quote: string };
@@ -95,9 +96,13 @@ export async function getStockData(rawCode: string): Promise<StockData> {
   const latestIncome = incomes[0];
   const q = quoteResult?.data;
   const quotePrice = typeof q?.f43 === "number" && q.f43 > 0 ? q.f43 / 100 : null;
-  const shares = typeof q?.f84 === "number" && q.f84 > 0 ? q.f84 : null;
+  const quoteShares = typeof q?.f84 === "number" && q.f84 > 0 ? q.f84 : null;
+  const reportedCapital = val(latestBalance, "SHARE_CAPITAL");
+  const sharesSource = quoteShares ? "quote" : reportedCapital > 0 ? "share_capital" : null;
+  const shares = quoteShares ?? (reportedCapital > 0 ? reportedCapital : null);
   if (!quotePrice) warnings.push("行情接口暂不可用：仅显示内在价值，无法计算相对现价空间。");
-  if (!shares) warnings.push("行情接口未返回总股本，无法给出每股估值。");
+  if (sharesSource === "share_capital") warnings.push(`行情未返回总股本，暂用 ${date(latestBalance, "REPORT_DATE")} 财报股本按每股面值 1 元折算股数；若实际面值不同或此后增发、回购，每股估值会有误差。`);
+  if (!shares) warnings.push("行情和财报均未返回可用股本，无法给出每股估值。");
   const industry = String(q?.f127 ?? latestIncome.INDUSTRY_NAME ?? "未分类");
   const unsupported = /银行|保险|证券|多元金融|金融服务/.test(industry) || /^(000001|600000|601[0-9]{3})$/.test(code) && /金融/.test(industry);
   if (unsupported) warnings.push("金融企业的营运资本、债务和现金口径与一般企业不同，本页 FCFF 模型不适用。");
@@ -105,7 +110,7 @@ export async function getStockData(rawCode: string): Promise<StockData> {
   return {
     code, name: String(latestIncome.SECURITY_NAME_ABBR ?? q?.f58 ?? code), market: market.suffix, industry,
     asOf: new Date().toISOString(), latestReport: date(latestIncome, "REPORT_DATE"), latestNotice: date(latestIncome, "NOTICE_DATE"),
-    price: quotePrice, quoteTime: typeof q?.f86 === "number" ? new Date(q.f86 * 1000).toISOString() : null, shares,
+    price: quotePrice, quoteTime: typeof q?.f86 === "number" ? new Date(q.f86 * 1000).toISOString() : null, shares, sharesSource,
     years, latestBalance: { reportDate: date(latestBalance, "REPORT_DATE"), cash: val(latestBalance, "MONETARYFUNDS"), debt: debt(latestBalance), minority: val(latestBalance, "MINORITY_EQUITY") },
     sourceUrls, warnings, unsupported,
   };
