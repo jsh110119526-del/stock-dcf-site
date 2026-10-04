@@ -1,0 +1,40 @@
+.assumption-source {
+  margin-top: 6px;
+  color: #2e7c59 !important;
+}
+
+.assumption-matrix th:nth-child(2),
+.assumption-matrix td:nth-child(2) {
+  min-width: 280px;
+}
+
+.assumption-matrix .assumption-source,
+.assumption-matrix .scenario-effective {
+  max-width: 165px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  line-height: 1.35;
+}
+
+.assumption-matrix .assumption-source {
+  max-width: 265px;
+}
+
+.apply-all {
+  flex: none;
+  border: 1px solid #98baa4;
+  border-radius: 8px;
+  background: #eef7ef;
+  color: #276446;
+  padding: 7px 9px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.apply-all:hover,
+.apply-all:focus-visible {
+  border-color: #367c64;
+  background: #e0f0e3;
+}

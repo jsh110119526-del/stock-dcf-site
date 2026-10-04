@@ -1,4 +1,5 @@
 import type { StockData } from "./finance";
+import { generateDefaultAssumptions, generateScenarioAssumptions } from "./assumptionGenerator.ts";
 
 export type AnnualAssumption = { growth: number; margin: number; tax: number; daRatio: number; capexRatio: number; nwcRatio: number; leaseReinvestmentRatio: number };
 export type Assumptions = { years: AnnualAssumption[]; wacc: number; terminalGrowth: number; extraCash: number; extraDebt: number; nonOperatingAssets: number; normalization: "latest" | "median3" };
@@ -7,30 +8,15 @@ export type Projection = AnnualAssumption & { year: number; revenue: number; ebi
 export type Valuation = { projections: Projection[]; pvExplicit: number; terminalValue: number; pvTerminal: number; enterpriseValue: number; equityValue: number; valuePerShare: number | null; upside: number | null; terminalShare: number; error: string | null; baseRevenue: number; baseNwc: number; cash: number; debt: number; minority: number; shares: number | null };
 
 const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
-const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 const median = (v: number[]) => { const a = v.filter(finite).sort((x,y) => x-y); return a.length ? a[Math.floor(a.length / 2)] : 0; };
 const empty = (error: string): Valuation => ({ projections: [], pvExplicit: 0, terminalValue: 0, pvTerminal: 0, enterpriseValue: 0, equityValue: 0, valuePerShare: null, upside: null, terminalShare: 0, error, baseRevenue: 0, baseNwc: 0, cash: 0, debt: 0, minority: 0, shares: null });
 
 export function suggestAssumptions(data: StockData): Assumptions {
-  const years = data.years.slice(0, 3), newest = years[0], oldest = years[years.length - 1];
-  const cagr = oldest && newest?.revenue > 0 && oldest.revenue > 0 && newest.year > oldest.year ? Math.pow(newest.revenue / oldest.revenue, 1 / (newest.year - oldest.year)) - 1 : 0.03;
-  const withRevenue = years.filter(y => y.revenue > 0);
-  const taxRates = years.filter(y => y.taxRate !== null).map(y => y.taxRate!);
-  const basis: AnnualAssumption = {
-    growth: clamp(cagr, -0.05, 0.12), margin: clamp(median(withRevenue.map(y => y.ebit / y.revenue)), -0.2, 0.4),
-    tax: clamp(taxRates.length ? median(taxRates) : 0.25, 0, 0.4),
-    daRatio: clamp(median(withRevenue.map(y => y.da / y.revenue)), 0, 0.25), capexRatio: clamp(median(withRevenue.map(y => y.capex / y.revenue)), 0, 0.3),
-    // Preserve capital-intensive business models: capping NWC at ±20% creates a fictitious year-one cash release.
-    nwcRatio: clamp(median(withRevenue.map(y => y.nwc / y.revenue)), -2, 2),
-    leaseReinvestmentRatio: clamp(median(withRevenue.map(y => y.rouDepreciation / y.revenue)), 0, 0.25),
-  };
-  return { years: Array.from({ length: 5 }, () => ({ ...basis })), wacc: 0.10, terminalGrowth: 0.025, extraCash: 0, extraDebt: 0, nonOperatingAssets: 0, normalization: "latest" };
+  return generateDefaultAssumptions(data);
 }
 
 export function scenarioFrom(base: Assumptions, scenario: Scenario): Assumptions {
-  if (scenario === "neutral") return structuredClone(base);
-  const sign = scenario === "optimistic" ? 1 : -1;
-  return { ...structuredClone(base), years: base.years.map(y => ({ ...y, growth: clamp(y.growth + sign * 0.025, -0.9, 1), margin: clamp(y.margin + sign * 0.015, -1, 1), capexRatio: Math.max(0, y.capexRatio - sign * 0.005) })), wacc: base.wacc - sign * 0.01, terminalGrowth: base.terminalGrowth + sign * 0.005 };
+  return generateScenarioAssumptions(base, scenario);
 }
 
 export function calculateDcf(data: StockData, a: Assumptions): Valuation {
