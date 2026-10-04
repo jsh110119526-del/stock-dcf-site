@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { applyAnnualAssumptionToAll, detectCompanyProfile, generateRevenueGrowthPath, getAssumptionBasis } from "../lib/assumptionGenerator.ts";
 import { calculateDcf, scenarioFrom, suggestAssumptions } from "../lib/dcf.ts";
 import { extractOperatingPeriods, type FinancialYear, type OperatingPeriod, type StockData } from "../lib/finance.ts";
-import { estimateRevenueTrend } from "../lib/revenueForecast.ts";
+import { estimateRevenueTrend, estimateNormalizedGrowth } from "../lib/revenueForecast.ts";
 
 function year(year: number, revenue: number, margin: number): FinancialYear {
   return {
@@ -151,7 +151,56 @@ test("negative historical median with positive latest TTM cannot dictate a negat
   assert.ok(basis.normalizedGrowth >= 0);
   assert.ok(assumptions.years[4].growth >= 0);
   assert.ok(Math.abs(assumptions.years[4].growth + .15) > .10);
+  assert.equal(assumptions.years[0].growth, basis.currentGrowth);
+  assert.ok(Math.abs(assumptions.years[0].growth - basis.historicalGrowth!) > .10);
+  assert.equal(assumptions.years[4].growth, basis.sustainableGrowth);
+  assert.ok(scenarioFrom(assumptions, "optimistic").years[4].growth > assumptions.years[4].growth);
   assert.match(basis.growthSource, /2026H1.*FY2026/);
+});
+
+test("revenue path explicitly interpolates near-term, normalized and sustainable anchors", () => {
+  const path = generateRevenueGrowthPath(-.04, .02, .03);
+  const expected = [-.04, -.007, .02, .0265, .03];
+  path.forEach((growth, index) => assert.ok(Math.abs(growth - expected[index]) < 1e-12));
+  // An obsolete two-argument caller must fail instead of reusing a historical target.
+  assert.throws(() => Reflect.apply(generateRevenueGrowthPath, undefined, [-.23, -.15]), /sustainable growth targets/);
+  assert.throws(() => generateRevenueGrowthPath(-.04, .02, Number.NaN), /finite/);
+});
+
+test("synthetic turnaround exposes the exact base calculation and ordered scenario paths", context => {
+  const data = recoveringCompany();
+  const basis = getAssumptionBasis(data), base = suggestAssumptions(data);
+  // Five annual revenues decline 15% each year, while latest H1 rises 20%.
+  // Latest TTM = 100 + 60 - 50 = 110; prior TTM = 117.647 + 50 - 58.824.
+  const priorTtm = 100e8 / .85 + 50e8 - (100e8 / .85) / 2;
+  const ttmGrowth = 110e8 / priorTtm - 1;
+  assert.ok(Math.abs(basis.trend.ttmGrowth! - ttmGrowth) < 1e-12);
+  assert.ok(ttmGrowth > 0);
+  const normalized = .025 * .40 + (-.03) * .20 + ttmGrowth * .25 + .15 * .15;
+  const sustainable = .025 * .80 + normalized * .20;
+  const expected = [.20, .20 + (normalized - .20) * .55, normalized,
+    normalized + (sustainable - normalized) * .65, sustainable];
+  base.years.forEach((year, index) => assert.ok(Math.abs(year.growth - expected[index]) < 1e-12));
+  assert.ok(Math.abs(basis.normalizedGrowth - normalized) < 1e-12);
+  assert.equal(basis.profile, "turnaround");
+  const bear = scenarioFrom(base, "pessimistic"), bull = scenarioFrom(base, "optimistic");
+  assert.ok(bear.years[4].growth < 0 && base.years[4].growth > 0 && bull.years[4].growth > base.years[4].growth);
+  // This fixture also proves that revenue work leaves the entire margin path intact.
+  const expectedMargins = [-.008, .0015, .011, .0205, .03];
+  base.years.forEach((year, index) => assert.ok(Math.abs(year.margin - expectedMargins[index]) < 1e-12));
+  const percent = (value: number) => Number((value * 100).toFixed(4));
+  context.diagnostic(JSON.stringify({ historicalMedianGrowth: percent(basis.historicalGrowth!),
+    ttmGrowth: percent(ttmGrowth), normalizedGrowth: percent(normalized), sustainableGrowth: percent(sustainable),
+    paths: { bear: bear.years.map(y => percent(y.growth)), base: base.years.map(y => percent(y.growth)), bull: bull.years.map(y => percent(y.growth)) } }));
+});
+
+test("changing a deeply negative historical reference cannot turn normal long-run growth into decline", () => {
+  const trend = estimateRevenueTrend(recoveringCompany(), -.15, "上一年实际同比");
+  const first = estimateNormalizedGrowth(-.15, trend, "食品零售", false);
+  const deeper = estimateNormalizedGrowth(-.40, trend, "食品零售", false);
+  assert.equal(first.normalizedGrowth, deeper.normalizedGrowth);
+  assert.equal(first.sustainableGrowth, deeper.sustainableGrowth);
+  assert.ok(first.sustainableGrowth >= 0);
 });
 
 test("turnaround base grows from a negative interim-based Y1 toward sustainable growth", () => {

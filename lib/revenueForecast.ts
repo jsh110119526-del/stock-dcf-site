@@ -107,19 +107,19 @@ export function detectStructuralDecline(annual: FinancialYear[], trend: RevenueT
     confirmed: consecutiveAnnualDecline && latestTtmDecline && profitNotImproving && cashflowDeteriorating };
 }
 
-export function estimateNormalizedGrowth(historicalGrowth: number | null, trend: RevenueTrend, industry: string, structural: boolean, terminalGrowth = .025) {
+export function estimateNormalizedGrowth(historicalMedianGrowth: number | null, trend: RevenueTrend, industry: string, structural: boolean, terminalGrowth = .025) {
   const knownMatureIndustry = /食品|饮料|零售|商贸|工程|建筑|公用|电力|交通|运输|采掘|有色|煤炭|钢铁|石油|化工/.test(industry);
-  const growthStage = !knownMatureIndustry && historicalGrowth !== null && historicalGrowth > .15 && trend.nearTermGrowth > .10;
+  const growthStage = !knownMatureIndustry && historicalMedianGrowth !== null && historicalMedianGrowth > .15 && trend.nearTermGrowth > .10;
   const maturitySource = knownMatureIndustry ? "成熟型行业参考" : growthStage ? "持续高增长历史参考" : industry === "未分类" ? "行业信息不足，按成熟企业参考" : "成熟企业参考";
   if (structural) {
-    const normalizedGrowth = clamp(.5 * (historicalGrowth ?? trend.nearTermGrowth) + .5 * (trend.ttmGrowth ?? trend.nearTermGrowth), -.20, -.02);
+    const normalizedGrowth = clamp(.5 * (historicalMedianGrowth ?? trend.nearTermGrowth) + .5 * (trend.ttmGrowth ?? trend.nearTermGrowth), -.20, -.02);
     const sustainableGrowth = clamp(normalizedGrowth * .5, -.08, -.01);
     return { normalizedGrowth, sustainableGrowth, terminalGrowth: sustainableGrowth, maturitySource };
   }
   // History is a bounded reference; negative observations cannot become an
   // unqualified permanent-decline assumption for an ongoing business.
   const signals = [{ value: terminalGrowth, weight: .40 }];
-  if (historicalGrowth !== null) signals.push({ value: clamp(historicalGrowth, -.03, .10), weight: .20 });
+  if (historicalMedianGrowth !== null) signals.push({ value: clamp(historicalMedianGrowth, -.03, .10), weight: .20 });
   if (trend.ttmGrowth !== null) signals.push({ value: clamp(trend.ttmGrowth, -.05, .15), weight: .25 });
   if (trend.interimGrowth !== null) signals.push({ value: clamp(trend.interimGrowth, -.05, .15), weight: .15 });
   const normalizedGrowth = clamp(signals.reduce((sum, signal) => sum + signal.value * signal.weight, 0) / signals.reduce((sum, signal) => sum + signal.weight, 0), 0, growthStage ? .12 : .06);
@@ -127,10 +127,18 @@ export function estimateNormalizedGrowth(historicalGrowth: number | null, trend:
   return { normalizedGrowth, sustainableGrowth, terminalGrowth, maturitySource };
 }
 
-export function generateRevenueGrowthPath(nearTerm: number, normalized: number, sustainable = normalized, pace: "slow" | "base" | "fast" = "base"): number[] {
-  return [nearTerm, lerp(nearTerm, normalized, pace === "fast" ? .85 : pace === "slow" ? .30 : .55),
-    pace === "slow" ? lerp(nearTerm, normalized, .75) : normalized,
-    lerp(normalized, sustainable, pace === "fast" ? .85 : .65), sustainable];
+export function generateRevenueGrowthPath(nearTermGrowth: number, normalizedGrowth: number, sustainableGrowth: number, pace: "slow" | "base" | "fast" = "base"): number[] {
+  // Y5 must be supplied explicitly. Never silently use the intermediate target
+  // (or a historical median passed by an outdated caller) as long-run growth.
+  if (![nearTermGrowth, normalizedGrowth, sustainableGrowth].every(Number.isFinite)) {
+    throw new RangeError("Revenue path requires finite near-term, normalized and sustainable growth targets.");
+  }
+  const y1 = nearTermGrowth;
+  const y2 = lerp(nearTermGrowth, normalizedGrowth, pace === "fast" ? .85 : pace === "slow" ? .30 : .55);
+  const y3 = pace === "slow" ? lerp(nearTermGrowth, normalizedGrowth, .75) : normalizedGrowth;
+  const y4 = lerp(normalizedGrowth, sustainableGrowth, pace === "fast" ? .85 : .65);
+  const y5 = sustainableGrowth;
+  return [y1, y2, y3, y4, y5];
 }
 
 export function generateScenarioRevenuePath(model: RevenueModel, scenario: Exclude<Scenario, "neutral">): number[] {
