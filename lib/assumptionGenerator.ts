@@ -1,5 +1,6 @@
 import type { StockData } from "./finance";
 import type { AnnualAssumption, Assumptions, Scenario } from "./dcf";
+import { estimateMarginTrend, type MarginTrend } from "./marginForecast.ts";
 import { detectStructuralDecline, estimateNormalizedGrowth, estimateRevenueTrend, generateRevenueGrowthPath, generateScenarioRevenuePath, type RevenueRegime, type RevenueTrend, type StructuralDeclineEvidence } from "./revenueForecast.ts";
 
 export { generateRevenueGrowthPath } from "./revenueForecast.ts";
@@ -18,6 +19,7 @@ export type AssumptionBasis = {
   revenueRegime: RevenueRegime;
   trend: RevenueTrend;
   structuralDecline: StructuralDeclineEvidence;
+  marginTrend: MarginTrend;
   currentMargin: number;
   normalizedMargin: number;
   growthSource: string;
@@ -74,6 +76,9 @@ export function getAssumptionBasis(data: StockData): AssumptionBasis {
   const normalizedMargin = profile === "turnaround"
     ? median(profitableMargins) ?? currentMargin
     : historicalMargin ?? currentMargin;
+  // Keep the existing FY-based company profile and normalized margin target.
+  // Only the Y1 anchor changes; revenue regime/scenarios are untouched.
+  const marginTrend = estimateMarginTrend(data, trend);
   if (!growthObservations.length) warnings.push("缺少连续年度收入数据：增长率暂按 0% 保留，无法推断长期正常化水平。");
   else if (growthObservations.length < 3) warnings.push(`收入增速仅有 ${growthObservations.length} 个历史样本，长期增长判断较弱。`);
   if (growthObservations.some(observation => observation.gap > 1)) warnings.push("收入年度数据存在缺口：跨年增速已换算为年化 CAGR。");
@@ -82,20 +87,21 @@ export function getAssumptionBasis(data: StockData): AssumptionBasis {
   if (profile === "turnaround" && !profitableMargins.length) warnings.push("未找到历史盈利年份：不自动假设扭亏，利润率暂保持最新实际水平。");
   else if (profile === "turnaround" && profitableMargins.length < 2) warnings.push("历史盈利年份仅有 1 年，扭亏目标的不确定性较高。");
   warnings.push(...trend.warnings);
+  warnings.push(...marginTrend.warnings);
   if (historicalGrowth !== null && historicalGrowth < -.05 && !structuralDecline.confirmed) warnings.push("历史收入增速明显为负，仅作参考；中性路径假设持续经营并逐步稳定，尚不代表复苏已被证实。");
   if (structuralDecline.confirmed) warnings.push("收入、TTM、利润率和现金流四组条件同时恶化：按结构性衰退情景保留负增长，并使用负的永续增长假设。");
   return {
-    profile, revenueRegime, trend, structuralDecline,
+    profile, revenueRegime, trend, structuralDecline, marginTrend,
     currentGrowth: clamp(currentGrowth, -0.75, 1),
     normalizedGrowth: revenueRegime === "insufficient" ? clamp(currentGrowth, -.75, 1) : normal.normalizedGrowth,
     sustainableGrowth: revenueRegime === "insufficient" ? clamp(currentGrowth, -.75, 1) : normal.sustainableGrowth,
     terminalGrowth: normal.terminalGrowth, historicalGrowth, maturitySource: normal.maturitySource,
     historicalGrowthSource: growthObservations.length ? `近 ${growthObservations.length} 期收入年化增速中位数（参考）` : "历史增速不足",
     sustainableGrowthSource: structuralDecline.confirmed ? "结构性衰退持续增长假设" : "可持续增长（接近永续增长）",
-    currentMargin: clamp(currentMargin, -0.5, 0.7), normalizedMargin: clamp(normalizedMargin, -0.5, 0.7),
+    currentMargin: clamp(marginTrend.margin, -0.5, 0.7), normalizedMargin: clamp(normalizedMargin, -0.5, 0.7),
     growthSource: trend.source,
     normalizedGrowthSource: revenueRegime === "insufficient" ? "数据不足，沿用当前增长率" : "正常化增长（综合趋势及长期约束）",
-    marginSource: latest ? `${latest.year} 实际 EBIT Margin` : "可用 EBIT 数据不足",
+    marginSource: marginTrend.source,
     normalizedMarginSource: profile === "turnaround" && profitableMargins.length
       ? `近 ${profitableMargins.length} 个盈利年份 EBIT Margin 中位数`
       : margins.length ? `近 ${margins.length} 年 EBIT Margin 中位数` : "数据不足，沿用当前利润率",
@@ -113,6 +119,8 @@ export function generateDefaultAssumptions(data: StockData): Assumptions {
     daRatio: clamp(ratioMedian(year => year.da / year.revenue), 0, 0.25),
     capexRatio: clamp(ratioMedian(year => year.capex / year.revenue), 0, 0.3),
     nwcRatio: clamp(ratioMedian(year => year.nwc / year.revenue), -2, 2),
+    // Capitalized leases: future ROU asset replacement proxy, NOT total rent,
+    // lease interest or principal payments. Existing lease debt is bridged once.
     leaseReinvestmentRatio: clamp(ratioMedian(year => year.rouDepreciation / year.revenue), 0, 0.25),
   };
   const growthPath = generateRevenueGrowthPath(basis.currentGrowth, basis.normalizedGrowth, basis.sustainableGrowth);

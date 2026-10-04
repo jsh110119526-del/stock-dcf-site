@@ -185,8 +185,10 @@ test("synthetic turnaround exposes the exact base calculation and ordered scenar
   assert.equal(basis.profile, "turnaround");
   const bear = scenarioFrom(base, "pessimistic"), bull = scenarioFrom(base, "optimistic");
   assert.ok(bear.years[4].growth < 0 && base.years[4].growth > 0 && bull.years[4].growth > base.years[4].growth);
-  // This fixture also proves that revenue work leaves the entire margin path intact.
-  const expectedMargins = [-.008, .0015, .011, .0205, .03];
+  // Margin now starts at latest TTM, but retains the same interpolation and
+  // profitable-history target. Revenue calculations above stay unchanged.
+  const ttmMargin = (-.8e8 + .6e8 - (-1e8)) / 110e8;
+  const expectedMargins = Array.from({ length: 5 }, (_, index) => ttmMargin + (.03 - ttmMargin) * index / 4);
   base.years.forEach((year, index) => assert.ok(Math.abs(year.margin - expectedMargins[index]) < 1e-12));
   const percent = (value: number) => Number((value * 100).toFixed(4));
   context.diagnostic(JSON.stringify({ historicalMedianGrowth: percent(basis.historicalGrowth!),
@@ -211,8 +213,8 @@ test("turnaround base grows from a negative interim-based Y1 toward sustainable 
   assert.ok(Math.abs(assumptions.years[0].growth + .10) < 1e-12);
   assert.ok(assumptions.years[4].growth > 0);
   assert.ok(assumptions.years.every((year, index) => index === 0 || year.growth >= assumptions.years[index - 1].growth));
-  // Revenue policy must not alter the existing loss-to-profitable margin path.
-  assert.ok(Math.abs(assumptions.years[0].margin + .008) < 1e-12);
+  // Revenue policy is unchanged; margin uses the independently updated TTM.
+  assert.ok(Math.abs(assumptions.years[0].margin - (-.8e8 + .45e8 + 1e8) / 95e8) < 1e-12);
   assert.ok(Math.abs(assumptions.years[4].margin - .03) < 1e-12);
 });
 
@@ -296,4 +298,76 @@ test("interim extraction excludes not-yet-disclosed reports and preserves missin
   assert.equal(periods[0].reportDate, "2026-06-30");
   assert.equal(periods[0].ebit, null);
   assert.equal(periods[0].ocf, null);
+});
+
+test("Test A: latest H1 changes the Y1 margin anchor without changing revenue or the normalized target", () => {
+  const data = recoveringCompany();
+  const basis = getAssumptionBasis(data), base = suggestAssumptions(data);
+  assert.notEqual(base.years[0].margin, data.years[0].ebit / data.years[0].revenue);
+  assert.equal(basis.marginTrend.kind, "ttm");
+  assert.match(basis.marginSource, /2026E EBIT Margin.*TTM.*2026H1/);
+  assert.equal(basis.profile, "turnaround");
+  assert.equal(basis.normalizedMargin, .03);
+  base.years.forEach((year, index) => {
+    assert.ok(Math.abs(year.margin - (basis.currentMargin + (.03 - basis.currentMargin) * index / 4)) < 1e-12);
+  });
+  const originalRevenuePath = generateRevenueGrowthPath(basis.currentGrowth, basis.normalizedGrowth, basis.sustainableGrowth);
+  assert.deepEqual(base.years.map(year => year.growth), originalRevenuePath);
+});
+
+test("Test B: complete matched TTM EBIT/revenue outrank the latest FY when profit seasonality is unreliable", () => {
+  const basis = getAssumptionBasis(recoveringCompany());
+  const expectedEbit = -.8e8 + .6e8 - (-1e8), expectedRevenue = 100e8 + 60e8 - 50e8;
+  assert.equal(basis.marginTrend.kind, "ttm");
+  assert.equal(basis.marginTrend.ttmEbit, expectedEbit);
+  assert.equal(basis.marginTrend.ttmRevenue, expectedRevenue);
+  assert.equal(basis.currentMargin, expectedEbit / expectedRevenue);
+  assert.equal(basis.marginTrend.estimatedFiscalEbit, null);
+  assert.ok(basis.marginTrend.warnings.some(warning => warning.includes("不强行推算全年")));
+});
+
+test("reliable FY EBIT estimate outranks TTM and uses EBIT's own seasonality, not revenue's", () => {
+  const data = company([year(2025, 100e8, .1), year(2024, 100e8, .1), year(2023, 100e8, .1)]);
+  data.latestReport = "2026-06-30";
+  // Revenue H1 share is 50%, but EBIT H1 share is 40%: separate denominators.
+  data.operatingPeriods = [interim("2026-06-30", 60e8, .10, 3e8),
+    interim("2025-06-30", 50e8, .08, 2e8), interim("2024-06-30", 50e8, .08, 2e8),
+    interim("2023-06-30", 50e8, .08, 2e8)];
+  const basis = getAssumptionBasis(data);
+  assert.equal(basis.marginTrend.kind, "fy-estimate");
+  assert.equal(basis.marginTrend.ebitSeasonalShare, .4);
+  assert.equal(basis.marginTrend.estimatedFiscalEbit, 15e8);
+  assert.equal(basis.marginTrend.estimatedFiscalRevenue, 120e8);
+  assert.equal(basis.currentMargin, .125);
+  assert.notEqual(basis.currentMargin, basis.marginTrend.ttmEbit! / basis.marginTrend.ttmRevenue!);
+  assert.match(basis.marginSource, /2026H1.*季节性估算/);
+});
+
+test("missing current or matched-prior EBIT falls back to FY with an explicit data warning", () => {
+  for (const index of [0, 1]) {
+    const data = recoveringCompany();
+    data.operatingPeriods![index].ebit = null;
+    const basis = getAssumptionBasis(data);
+    assert.equal(basis.marginTrend.kind, "latest-fy");
+    assert.equal(basis.currentMargin, -.008);
+    assert.equal(basis.marginTrend.ttmEbit, null);
+    assert.match(basis.marginSource, /2025 完整年报/);
+    assert.ok(basis.warnings.some(warning => warning.includes("利润率回退")));
+  }
+});
+
+test("zero interim EBIT is valid data, not a missing-value fallback", () => {
+  const data = recoveringCompany();
+  data.operatingPeriods![0].ebit = 0;
+  const basis = getAssumptionBasis(data);
+  assert.equal(basis.marginTrend.kind, "ttm");
+  assert.ok(Math.abs(basis.currentMargin - (.2e8 / 110e8)) < 1e-12);
+});
+
+test("undisclosed newer quarters cannot replace the disclosed H1 margin anchor", () => {
+  const data = recoveringCompany();
+  data.operatingPeriods!.unshift({ reportDate: "2026-09-30", noticeDate: "2026-10-30", revenue: 90e8, ebit: 9e8, ocf: 9e8 });
+  const basis = getAssumptionBasis(data);
+  assert.match(basis.marginSource, /2026H1/);
+  assert.equal(basis.marginTrend.ttmRevenue, 110e8);
 });

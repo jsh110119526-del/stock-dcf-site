@@ -34,6 +34,10 @@ const date = (r: Report, k: string) => String(r[k] ?? "").slice(0, 10);
 const missing = (r: Report, k: string) => r[k] === null || r[k] === undefined;
 
 function operatingEbit(income: Report): number {
+  // Capitalized lease basis: retain ROU depreciation in operating profit;
+  // add financing interest back (including lease interest when disclosed in
+  // FE_INTEREST_EXPENSE). Do NOT add total rents back or deduct them again.
+  // Aggregated fields cannot verify lease-interest completeness: see warnings.
   return val(income, "OPERATE_PROFIT") - val(income, "INVEST_INCOME") - val(income, "OTHER_INCOME") - val(income, "ASSET_DISPOSAL_INCOME") + val(income, "FE_INTEREST_EXPENSE");
 }
 
@@ -119,6 +123,7 @@ export async function getStockData(rawCode: string): Promise<StockData> {
     if (!balance || !cf) return null;
     const revenue = val(income, "TOTAL_OPERATE_INCOME");
     const ebit = operatingEbit(income);
+    // ROU depreciation is non-cash. It belongs in D&A, not cash Capex/rent.
     const rouDepreciation = val(cf, "USERIGHT_ASSET_AMORTIZE");
     const da = val(cf, "FA_IR_DEPR") + val(cf, "IA_AMORTIZE") + val(cf, "LPE_AMORTIZE") + rouDepreciation;
     const capex = val(cf, "CONSTRUCT_LONG_ASSET");
@@ -136,6 +141,8 @@ export async function getStockData(rawCode: string): Promise<StockData> {
     y.deltaNwc = y.nwc - prior.nwc;
     const balance = balancesByDate.get(y.reportDate), oldBalance = balancesByDate.get(prior.reportDate);
     if (balance && oldBalance && !missing(balance, "USERIGHT_ASSET") && !missing(oldBalance, "USERIGHT_ASSET")) {
+      // Historical ROU additions proxy; remeasurement/impairment/disposals
+      // cannot be separated from aggregate data. This is NOT lease cash paid.
       y.leaseReinvestment = Math.max(0, val(balance, "USERIGHT_ASSET") - val(oldBalance, "USERIGHT_ASSET") + y.rouDepreciation);
     }
     if ((y.taxRate !== null || y.ebit <= 0) && y.leaseReinvestment !== null) y.fcff = y.ebit - Math.max(0, y.ebit) * (y.taxRate ?? 0) + y.da - y.capex - y.leaseReinvestment - y.deltaNwc;
@@ -164,7 +171,8 @@ export async function getStockData(rawCode: string): Promise<StockData> {
   if (unsupported) warnings.push("金融企业的营运资本、债务和现金口径与一般企业不同，本页 FCFF 模型不适用。");
   warnings.push("货币资金可能包含受限资金；默认未加回非经营金融资产。请按公告附注在下方桥接项中手工修正。");
   warnings.push("一年内到期非流动负债未自动计入有息债务：该汇总项可含租赁及非有息负债，直接相加可能重计。请核对附注后在额外有息债务中录入应计部分。");
-  warnings.push("使用权资产折旧默认以同额未来租赁再投资抵消；新租赁资产无法仅从现金资本开支识别，租赁密集型公司请校正逐年假设。");
+  warnings.push("采用租赁资本化近似：EBIT 保留使用权折旧、加回已披露融资利息；D&A 含使用权折旧。未来租赁再投资按使用权折旧/收入中位数估计资产替换，不扣全部租金或偿还本金；现有长期租赁负债仅在股权桥接扣一次。");
+  warnings.push("聚合财报无法完整核实租赁利息、短期/可变租金、新增使用权资产和重估变动；租赁再投资是资产替换假设，不是已核实现金支出，租赁密集型公司需按附注校正。");
   return {
     code, name: String(latestIncome.SECURITY_NAME_ABBR ?? q?.f58 ?? code), market: market.suffix, industry,
     operatingPeriods: extractOperatingPeriods(incomes, cashflows, new Date().toISOString().slice(0, 10)),

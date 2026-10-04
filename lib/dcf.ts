@@ -36,9 +36,15 @@ export function calculateDcf(data: StockData, a: Assumptions): Valuation {
   const baseRevenue = revenue, baseNwc = nwc, projections: Projection[] = [];
   for (let i = 0; i < 5; i++) {
     const y = a.years[i]; revenue *= 1 + y.growth;
+    // Normalized cash tax, not an immediate refund / deferred-tax shield.
+    // EBIT <= 0 therefore leaves NOPAT = EBIT (no tax benefit assumed).
     const ebit = revenue * y.margin, taxExpense = Math.max(0, ebit) * y.tax;
     const da = revenue * y.daRatio, capex = revenue * y.capexRatio;
     const nextNwc = revenue * y.nwcRatio, deltaNwc = nextNwc - nwc; nwc = nextNwc;
+    // Capitalized-lease policy: EBIT includes ROU depreciation and excludes
+    // lease interest; D&A adds ROU depreciation back. Reinvestment estimates
+    // future ROU asset additions/replacement, NOT existing rent/principal.
+    // Never subtract lease-debt repayment or full lease cash payments here.
     const leaseReinvestment = revenue * y.leaseReinvestmentRatio;
     const fcff = ebit - taxExpense + da - capex - leaseReinvestment - deltaNwc;
     projections.push({ ...y, year: data.years[0].year + i + 1, revenue, ebit, taxExpense, da, capex, nwc, deltaNwc, leaseReinvestment, fcff, pv: fcff / Math.pow(1 + a.wacc, i + 1) });
@@ -47,6 +53,8 @@ export function calculateDcf(data: StockData, a: Assumptions): Valuation {
   const terminalValue = projections[4].fcff * (1 + a.terminalGrowth) / (a.wacc - a.terminalGrowth);
   const pvTerminal = terminalValue / Math.pow(1 + a.wacc, 5), enterpriseValue = pvExplicit + pvTerminal;
   const cash = data.latestBalance.cash + a.extraCash, debt = data.latestBalance.debt + a.extraDebt, minority = data.latestBalance.minority;
+  // `debt` already includes LEASE_LIAB exactly once. Do not subtract lease
+  // liabilities separately again; financing repayment is excluded from FCFF.
   const equityValue = enterpriseValue + cash + a.nonOperatingAssets - debt - minority;
   const valid = terminalValue > 0 && enterpriseValue > 0 && equityValue > 0;
   const valuePerShare = valid ? equityValue / data.shares : null;

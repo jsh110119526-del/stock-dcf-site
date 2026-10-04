@@ -74,3 +74,56 @@ test("scenario changes preserve neutral input and change risk assumptions", () =
   assert.ok(p.wacc>a.wacc && o.wacc<a.wacc); assert.ok(p.years[0].growth<a.years[0].growth && o.years[0].growth>a.years[0].growth);
   assert.equal(a.wacc,.10);
 });
+
+test("Test C: EBIT -100 at 25% cash tax gives zero tax and NOPAT -100, including the zero boundary", () => {
+  const d = data({ years: [row(2025), row(2024), row(2023)].map(year => ({ ...year, revenue: 1000, nwc: 0 })) });
+  for (const margin of [-.1, 0]) {
+    const a = suggestAssumptions(d);
+    a.years = a.years.map(year => ({ ...year, growth: 0, margin, tax: .25, daRatio: 0, capexRatio: 0, leaseReinvestmentRatio: 0, nwcRatio: 0 }));
+    const p = calculateDcf(d, a).projections[0];
+    assert.equal(p.ebit, margin === 0 ? 0 : -100);
+    assert.equal(p.taxExpense, 0);
+    assert.equal(p.ebit - p.taxExpense, margin === 0 ? 0 : -100);
+    assert.equal(p.fcff, margin === 0 ? 0 : -100);
+  }
+});
+
+test("Test D: EBIT +100 at 25% cash tax gives tax 25 and NOPAT 75", () => {
+  const d = data({ years: [row(2025), row(2024), row(2023)].map(year => ({ ...year, revenue: 1000, nwc: 0 })) });
+  const a = suggestAssumptions(d);
+  a.years = a.years.map(year => ({ ...year, growth: 0, margin: .1, tax: .25, daRatio: 0, capexRatio: 0, leaseReinvestmentRatio: 0, nwcRatio: 0 }));
+  const p = calculateDcf(d, a).projections[0];
+  assert.equal(p.ebit, 100);
+  assert.equal(p.taxExpense, 25);
+  assert.equal(p.ebit - p.taxExpense, 75);
+  assert.equal(p.fcff, 75);
+});
+
+test("Test E: capitalized lease replacement is not existing lease principal; lease debt is bridged exactly once", () => {
+  const d = data({ years: [row(2025), row(2024), row(2023)].map(year => ({ ...year, da: 3e8, rouDepreciation: 1e8 })) });
+  const a = suggestAssumptions(d), v = calculateDcf(d, a);
+  assert.equal(a.years[0].leaseReinvestmentRatio, .01);
+  for (const p of v.projections) {
+    // ROU add-back and asset replacement offset; no extra rent or financing
+    // principal is deducted on top of EBIT and the one reinvestment line.
+    near(p.fcff, p.ebit - p.taxExpense + p.revenue * .02 - p.capex - p.deltaNwc, .001);
+  }
+  const leaseDebt = 2e8;
+  const financed = { ...d, latestBalance: { ...d.latestBalance, debt: d.latestBalance.debt + leaseDebt, leaseLiability: leaseDebt } };
+  const withLease = calculateDcf(financed, a);
+  assert.deepEqual(withLease.projections, v.projections);
+  near(withLease.enterpriseValue, v.enterpriseValue, .001);
+  near(v.equityValue - withLease.equityValue, leaseDebt, .001);
+  near(withLease.debt - v.debt, leaseDebt, .001);
+});
+
+test("changing future lease asset investment does not subtract or change bridge lease debt again", () => {
+  const d = data();
+  d.latestBalance.leaseLiability = 1e8; // already included in total debt
+  const a = suggestAssumptions(d), before = calculateDcf(d, a);
+  const increased = { ...a, years: a.years.map(year => ({ ...year, leaseReinvestmentRatio: year.leaseReinvestmentRatio + .01 })) };
+  const after = calculateDcf(d, increased);
+  assert.equal(after.debt, before.debt);
+  before.projections.forEach((p, index) => near(p.fcff - after.projections[index].fcff, p.revenue * .01, .001));
+  near(before.equityValue - after.equityValue, before.enterpriseValue - after.enterpriseValue, .001);
+});
