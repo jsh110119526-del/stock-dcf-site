@@ -1,8 +1,9 @@
 import type { StockData } from "./finance";
 import { generateDefaultAssumptions, generateScenarioAssumptions } from "./assumptionGenerator.ts";
+import type { RevenueModel } from "./revenueForecast";
 
 export type AnnualAssumption = { growth: number; margin: number; tax: number; daRatio: number; capexRatio: number; nwcRatio: number; leaseReinvestmentRatio: number };
-export type Assumptions = { years: AnnualAssumption[]; wacc: number; terminalGrowth: number; extraCash: number; extraDebt: number; nonOperatingAssets: number; normalization: "latest" | "median3" };
+export type Assumptions = { years: AnnualAssumption[]; wacc: number; terminalGrowth: number; extraCash: number; extraDebt: number; nonOperatingAssets: number; normalization: "latest" | "median3"; revenueModel?: RevenueModel };
 export type Scenario = "pessimistic" | "neutral" | "optimistic";
 export type Projection = AnnualAssumption & { year: number; revenue: number; ebit: number; taxExpense: number; da: number; capex: number; nwc: number; deltaNwc: number; leaseReinvestment: number; fcff: number; pv: number };
 export type Valuation = { projections: Projection[]; pvExplicit: number; terminalValue: number; pvTerminal: number; enterpriseValue: number; equityValue: number; valuePerShare: number | null; upside: number | null; terminalShare: number; error: string | null; baseRevenue: number; baseNwc: number; cash: number; debt: number; minority: number; shares: number | null };

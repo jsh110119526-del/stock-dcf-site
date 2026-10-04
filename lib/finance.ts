@@ -4,6 +4,13 @@ export type FinancialYear = {
   year: number; reportDate: string; noticeDate: string; revenue: number; ebit: number;
   netProfit: number; ocf: number; capex: number; da: number; rouDepreciation: number; nwc: number;
   deltaNwc: number | null; leaseReinvestment: number | null; taxRate: number | null; fcff: number | null; cash: number; debt: number; minority: number;
+  ebitAvailable?: boolean; ocfAvailable?: boolean;
+};
+
+// Income and cash-flow interim values are cumulative year-to-date amounts.
+export type OperatingPeriod = {
+  reportDate: string; noticeDate: string; revenue: number;
+  ebit: number | null; ocf: number | null;
 };
 
 export type StockData = {
@@ -12,6 +19,7 @@ export type StockData = {
   price: number | null; quoteTime: string | null; shares: number | null;
   sharesSource: "equity_history" | null; sharesReportDate: string | null; sharesNoticeDate: string | null; reportedShareCapital: number | null;
   years: FinancialYear[];
+  operatingPeriods?: OperatingPeriod[];
   latestBalance: { reportDate: string; cash: number; debt: number; minority: number; currentMaturities: number; leaseLiability: number; financialAssets: number };
   sourceUrls: { income: string; balance: string; cashflow: string; equity: string; quote: string };
   warnings: string[]; criticalMissing: string[]; unsupported: boolean;
@@ -24,6 +32,22 @@ const nullable = (x: unknown): number | null => typeof x === "number" && Number.
 const val = (r: Report, k: string) => num(r[k]);
 const date = (r: Report, k: string) => String(r[k] ?? "").slice(0, 10);
 const missing = (r: Report, k: string) => r[k] === null || r[k] === undefined;
+
+function operatingEbit(income: Report): number {
+  return val(income, "OPERATE_PROFIT") - val(income, "INVEST_INCOME") - val(income, "OTHER_INCOME") - val(income, "ASSET_DISPOSAL_INCOME") + val(income, "FE_INTEREST_EXPENSE");
+}
+
+export function extractOperatingPeriods(incomes: Report[], cashflows: Report[], asOf: string): OperatingPeriod[] {
+  const disclosed = (report: Report) => date(report, "REPORT_DATE") <= asOf && date(report, "NOTICE_DATE") <= asOf;
+  const cashflowsByDate = new Map(cashflows.filter(disclosed).map(report => [date(report, "REPORT_DATE"), report]));
+  return incomes.filter(report => disclosed(report) && /-(03-31|06-30|09-30)$/.test(date(report, "REPORT_DATE")) && (nullable(report.TOTAL_OPERATE_INCOME) ?? 0) > 0)
+    .map(income => {
+      const reportDate = date(income, "REPORT_DATE"), cashflow = cashflowsByDate.get(reportDate);
+      return { reportDate, noticeDate: date(income, "NOTICE_DATE"), revenue: val(income, "TOTAL_OPERATE_INCOME"),
+        ebit: missing(income, "OPERATE_PROFIT") ? null : operatingEbit(income),
+        ocf: cashflow ? nullable(cashflow.NETCASH_OPERATE) : null };
+    }).sort((a, b) => b.reportDate.localeCompare(a.reportDate));
+}
 
 function marketOf(code: string) {
   if (/^(60|68)/.test(code)) return { suffix: "SH", secid: "1" };
@@ -94,14 +118,15 @@ export async function getStockData(rawCode: string): Promise<StockData> {
     const cf = cashflowsByDate.get(reportDate);
     if (!balance || !cf) return null;
     const revenue = val(income, "TOTAL_OPERATE_INCOME");
-    const interest = val(income, "FE_INTEREST_EXPENSE");
-    const ebit = val(income, "OPERATE_PROFIT") - val(income, "INVEST_INCOME") - val(income, "OTHER_INCOME") - val(income, "ASSET_DISPOSAL_INCOME") + interest;
+    const ebit = operatingEbit(income);
     const rouDepreciation = val(cf, "USERIGHT_ASSET_AMORTIZE");
     const da = val(cf, "FA_IR_DEPR") + val(cf, "IA_AMORTIZE") + val(cf, "LPE_AMORTIZE") + rouDepreciation;
     const capex = val(cf, "CONSTRUCT_LONG_ASSET");
     const taxRate = val(income, "TOTAL_PROFIT") > 0 && !missing(income, "INCOME_TAX") ? Math.min(0.4, Math.max(0, val(income, "INCOME_TAX") / val(income, "TOTAL_PROFIT"))) : null;
     if (missing(cf, "USERIGHT_ASSET_AMORTIZE")) warnings.push(`${reportDate.slice(0,4)} 年使用权资产折旧未披露，按 0 处理。`);
     const row: FinancialYear = { year: Number(reportDate.slice(0, 4)), reportDate, noticeDate: date(income, "NOTICE_DATE"), revenue, ebit, netProfit: val(income, "NETPROFIT"), ocf: val(cf, "NETCASH_OPERATE"), capex, da, rouDepreciation, nwc: nwc(balance), deltaNwc: null, leaseReinvestment: null, taxRate, fcff: null, cash: val(balance, "MONETARYFUNDS"), debt: debt(balance), minority: val(balance, "MINORITY_EQUITY") };
+    row.ebitAvailable = !missing(income, "OPERATE_PROFIT");
+    row.ocfAvailable = !missing(cf, "NETCASH_OPERATE");
     return row;
   }).filter((x): x is FinancialYear => x !== null).sort((a, b) => b.year - a.year);
   if (!years.length) throw new Error("没有找到可对齐的年度利润表、现金流量表和资产负债表。");
@@ -142,6 +167,7 @@ export async function getStockData(rawCode: string): Promise<StockData> {
   warnings.push("使用权资产折旧默认以同额未来租赁再投资抵消；新租赁资产无法仅从现金资本开支识别，租赁密集型公司请校正逐年假设。");
   return {
     code, name: String(latestIncome.SECURITY_NAME_ABBR ?? q?.f58 ?? code), market: market.suffix, industry,
+    operatingPeriods: extractOperatingPeriods(incomes, cashflows, new Date().toISOString().slice(0, 10)),
     asOf: new Date().toISOString(), latestReport: date(latestIncome, "REPORT_DATE"), latestNotice: date(latestIncome, "NOTICE_DATE"),
     price: quotePrice, quoteTime: typeof q?.f86 === "number" ? new Date(q.f86 * 1000).toISOString() : null, shares, sharesSource, sharesReportDate: equity?.effectiveDate ?? null, sharesNoticeDate: equity?.noticeDate ?? null, reportedShareCapital: reportedCapital,
     years, latestBalance: { reportDate: date(latestBalance, "REPORT_DATE"), cash: val(latestBalance, "MONETARYFUNDS"), debt: debt(latestBalance), minority: val(latestBalance, "MINORITY_EQUITY"), currentMaturities: val(latestBalance, "NONCURRENT_LIAB_1YEAR"), leaseLiability: val(latestBalance, "LEASE_LIAB"), financialAssets: val(latestBalance, "TRADE_FINASSET_NOTFVTPL") + val(latestBalance, "TRADE_FINASSET") + val(latestBalance, "OTHER_NONCURRENT_FINASSET") },

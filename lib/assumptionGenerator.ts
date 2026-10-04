@@ -1,11 +1,23 @@
 import type { StockData } from "./finance";
 import type { AnnualAssumption, Assumptions, Scenario } from "./dcf";
+import { detectStructuralDecline, estimateNormalizedGrowth, estimateRevenueTrend, generateRevenueGrowthPath, generateScenarioRevenuePath, type RevenueRegime, type RevenueTrend, type StructuralDeclineEvidence } from "./revenueForecast.ts";
+
+export { generateRevenueGrowthPath } from "./revenueForecast.ts";
 
 export type CompanyProfile = "turnaround" | "cyclical" | "stable" | "insufficient";
 export type AssumptionBasis = {
   profile: CompanyProfile;
   currentGrowth: number;
   normalizedGrowth: number;
+  sustainableGrowth: number;
+  terminalGrowth: number;
+  historicalGrowth: number | null;
+  historicalGrowthSource: string;
+  sustainableGrowthSource: string;
+  maturitySource: string;
+  revenueRegime: RevenueRegime;
+  trend: RevenueTrend;
+  structuralDecline: StructuralDeclineEvidence;
   currentMargin: number;
   normalizedMargin: number;
   growthSource: string;
@@ -22,10 +34,6 @@ const median = (values: number[]) => {
   return sorted.length ? (sorted[middle] + sorted[Math.floor((sorted.length - 1) / 2)]) / 2 : null;
 };
 
-export function generateRevenueGrowthPath(current: number, normalized: number): number[] {
-  return Array.from({ length: 5 }, (_, index) => current + (normalized - current) * index / 4);
-}
-
 export function generateMarginPath(current: number, normalized: number): number[] {
   return Array.from({ length: 5 }, (_, index) => current + (normalized - current) * index / 4);
 }
@@ -39,7 +47,7 @@ export function detectCompanyProfile(currentMargin: number, historicMargins: num
 }
 
 export function getAssumptionBasis(data: StockData): AssumptionBasis {
-  const annual = data.years.filter(year => year.revenue > 0).slice(0, 5);
+  const annual = data.years.filter(year => year.revenue > 0).sort((a, b) => b.year - a.year).slice(0, 5);
   const latest = annual[0];
   const margins = annual.map(year => year.ebit / year.revenue);
   const growthObservations = annual.slice(0, -1).map((year, index) => {
@@ -47,8 +55,18 @@ export function getAssumptionBasis(data: StockData): AssumptionBasis {
     return { value: gap > 0 && older.revenue > 0 ? Math.pow(year.revenue / older.revenue, 1 / gap) - 1 : Number.NaN, gap, recentYear: year.year, olderYear: older.year };
   }).filter(observation => Number.isFinite(observation.value));
   const warnings: string[] = [];
-  const currentGrowth = growthObservations[0]?.value ?? 0;
+  const annualGrowth = growthObservations[0]?.value ?? 0;
   const historicalGrowth = median(growthObservations.map(observation => observation.value));
+  const annualGrowthSource = growthObservations[0]
+    ? growthObservations[0].gap === 1 ? `${latest.year} 实际收入同比` : `${growthObservations[0].olderYear}–${growthObservations[0].recentYear} 年收入 CAGR`
+    : "可用收入同比不足";
+  const trend = estimateRevenueTrend(data, annualGrowth, annualGrowthSource);
+  const structuralDecline = detectStructuralDecline(annual, trend);
+  const revenueRegime: RevenueRegime = structuralDecline.confirmed ? "structural-decline"
+    : !growthObservations.length && trend.estimatedFiscalRevenue === null ? "insufficient"
+    : annualGrowth < -.05 || trend.nearTermGrowth < -.02 || (annual[0]?.ebit ?? 0) < 0 ? "recovery" : "normal";
+  const normal = estimateNormalizedGrowth(historicalGrowth, trend, data.industry, structuralDecline.confirmed);
+  const currentGrowth = trend.nearTermGrowth;
   const currentMargin = margins[0] ?? 0;
   const profile = detectCompanyProfile(currentMargin, margins);
   const profitableMargins = margins.filter(value => value > 0);
@@ -63,18 +81,20 @@ export function getAssumptionBasis(data: StockData): AssumptionBasis {
   else if (margins.length < 3) warnings.push(`EBIT 利润率仅有 ${margins.length} 个历史样本，正常化判断较弱。`);
   if (profile === "turnaround" && !profitableMargins.length) warnings.push("未找到历史盈利年份：不自动假设扭亏，利润率暂保持最新实际水平。");
   else if (profile === "turnaround" && profitableMargins.length < 2) warnings.push("历史盈利年份仅有 1 年，扭亏目标的不确定性较高。");
+  warnings.push(...trend.warnings);
+  if (historicalGrowth !== null && historicalGrowth < -.05 && !structuralDecline.confirmed) warnings.push("历史收入增速明显为负，仅作参考；中性路径假设持续经营并逐步稳定，尚不代表复苏已被证实。");
+  if (structuralDecline.confirmed) warnings.push("收入、TTM、利润率和现金流四组条件同时恶化：按结构性衰退情景保留负增长，并使用负的永续增长假设。");
   return {
-    profile,
-    currentGrowth: clamp(currentGrowth, -0.75, 1), normalizedGrowth: clamp(historicalGrowth ?? currentGrowth, -0.5, 0.5),
+    profile, revenueRegime, trend, structuralDecline,
+    currentGrowth: clamp(currentGrowth, -0.75, 1),
+    normalizedGrowth: revenueRegime === "insufficient" ? clamp(currentGrowth, -.75, 1) : normal.normalizedGrowth,
+    sustainableGrowth: revenueRegime === "insufficient" ? clamp(currentGrowth, -.75, 1) : normal.sustainableGrowth,
+    terminalGrowth: normal.terminalGrowth, historicalGrowth, maturitySource: normal.maturitySource,
+    historicalGrowthSource: growthObservations.length ? `近 ${growthObservations.length} 期收入年化增速中位数（参考）` : "历史增速不足",
+    sustainableGrowthSource: structuralDecline.confirmed ? "结构性衰退持续增长假设" : "可持续增长（接近永续增长）",
     currentMargin: clamp(currentMargin, -0.5, 0.7), normalizedMargin: clamp(normalizedMargin, -0.5, 0.7),
-    growthSource: growthObservations[0]
-      ? growthObservations[0].gap === 1 ? `${latest.year} 实际收入同比` : `${growthObservations[0].olderYear}–${growthObservations[0].recentYear} 年收入 CAGR`
-      : "可用收入同比不足",
-    normalizedGrowthSource: growthObservations.length
-      ? growthObservations.every(observation => observation.gap === 1)
-        ? `近 ${growthObservations.length} 年收入增速中位数`
-        : `近 ${growthObservations.length} 期收入年化增速中位数`
-      : "数据不足，沿用当前增长率",
+    growthSource: trend.source,
+    normalizedGrowthSource: revenueRegime === "insufficient" ? "数据不足，沿用当前增长率" : "正常化增长（综合趋势及长期约束）",
     marginSource: latest ? `${latest.year} 实际 EBIT Margin` : "可用 EBIT 数据不足",
     normalizedMarginSource: profile === "turnaround" && profitableMargins.length
       ? `近 ${profitableMargins.length} 个盈利年份 EBIT Margin 中位数`
@@ -95,11 +115,12 @@ export function generateDefaultAssumptions(data: StockData): Assumptions {
     nwcRatio: clamp(ratioMedian(year => year.nwc / year.revenue), -2, 2),
     leaseReinvestmentRatio: clamp(ratioMedian(year => year.rouDepreciation / year.revenue), 0, 0.25),
   };
-  const growthPath = generateRevenueGrowthPath(basis.currentGrowth, basis.normalizedGrowth);
+  const growthPath = generateRevenueGrowthPath(basis.currentGrowth, basis.normalizedGrowth, basis.sustainableGrowth);
   const marginPath = generateMarginPath(basis.currentMargin, basis.normalizedMargin);
   return {
     years: Array.from({ length: 5 }, (_, index) => ({ ...stable, growth: growthPath[index], margin: marginPath[index] })),
-    wacc: 0.10, terminalGrowth: 0.025, extraCash: 0, extraDebt: 0, nonOperatingAssets: 0, normalization: "latest",
+    wacc: 0.10, terminalGrowth: basis.terminalGrowth, extraCash: 0, extraDebt: 0, nonOperatingAssets: 0, normalization: "latest",
+    revenueModel: { regime: basis.revenueRegime, nearTermGrowth: basis.currentGrowth, normalizedGrowth: basis.normalizedGrowth, sustainableGrowth: basis.sustainableGrowth, defaultPath: growthPath },
   };
 }
 
@@ -110,18 +131,22 @@ export function applyAnnualAssumptionToAll(base: Assumptions, field: keyof Annua
 export function generateScenarioAssumptions(base: Assumptions, scenario: Scenario): Assumptions {
   if (scenario === "neutral") return structuredClone(base);
   const direction = scenario === "optimistic" ? 1 : -1;
+  const scenarioGrowth = base.revenueModel ? generateScenarioRevenuePath(base.revenueModel, scenario) : null;
   return {
     ...structuredClone(base),
     years: base.years.map((year, index) => {
       const progress = index / 4;
       return {
         ...year,
-        growth: clamp(year.growth + direction * (0.01 + 0.015 * progress), -0.9, 1),
+        // Add the scenario difference to the current user input; never regenerate
+        // and replace manually edited base cells from their original defaults.
+        growth: clamp(year.growth + (scenarioGrowth && base.revenueModel ? scenarioGrowth[index] - base.revenueModel.defaultPath[index] : direction * (0.01 + 0.015 * progress)), -0.9, 1),
         margin: clamp(year.margin + direction * (0.003 + 0.012 * progress), -1, 1),
         capexRatio: Math.max(0, year.capexRatio - direction * 0.005),
       };
     }),
     wacc: base.wacc - direction * 0.01,
-    terminalGrowth: base.terminalGrowth + direction * 0.005,
+    terminalGrowth: clamp(base.terminalGrowth + (scenarioGrowth && base.revenueModel
+      ? scenarioGrowth[4] - base.revenueModel.defaultPath[4] : direction * .005), -.10, .08),
   };
 }

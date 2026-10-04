@@ -29,7 +29,7 @@ test("latest disclosed shares respect both effective and notice dates", () => {
   assert.equal(latestDisclosedShares(rows,"2026-10-06")?.shares,11);
 });
 test("first-year delta NWC uses actual balance-sheet base", () => {
-  const d = data(); const a = suggestAssumptions(d); a.years[0].nwcRatio = .2; a.years[0].growth = 0;
+  const d = data(); const a = suggestAssumptions(d); a.years[0].nwcRatio = .2; a.years[0].growth = 0; a.years[1].growth = 0;
   const v = calculateDcf(d,a);
   near(v.projections[0].deltaNwc,10e8,.001);
   near(v.projections[1].deltaNwc,-10e8,.001);

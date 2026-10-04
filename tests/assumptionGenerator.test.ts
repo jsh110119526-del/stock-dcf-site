@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { applyAnnualAssumptionToAll, detectCompanyProfile, generateRevenueGrowthPath, getAssumptionBasis } from "../lib/assumptionGenerator.ts";
 import { calculateDcf, scenarioFrom, suggestAssumptions } from "../lib/dcf.ts";
-import type { FinancialYear, StockData } from "../lib/finance.ts";
+import { extractOperatingPeriods, type FinancialYear, type OperatingPeriod, type StockData } from "../lib/finance.ts";
+import { estimateRevenueTrend } from "../lib/revenueForecast.ts";
 
 function year(year: number, revenue: number, margin: number): FinancialYear {
   return {
@@ -59,8 +60,8 @@ test("cyclical: high current EBIT margin reverts to recent historical median", (
   assert.ok(margins.every((margin, index) => index === 0 || margin < margins[index - 1]));
 });
 
-test("stable company: revenue growth moves from latest rate to historical normal", () => {
-  const path = generateRevenueGrowthPath(-.025, .03);
+test("stable company: revenue growth moves through normalized to sustainable growth", () => {
+  const path = generateRevenueGrowthPath(-.025, .02, .03);
   assert.equal(path.length, 5);
   assert.equal(path[0], -.025);
   assert.equal(path[4], .03);
@@ -75,7 +76,7 @@ test("stable company: revenue growth moves from latest rate to historical normal
   assert.equal(basis.profile, "stable");
   assert.ok(generated[0] < generated[4]);
   assert.ok(new Set(generated).size > 1);
-  assert.ok(Math.abs(generated[4] - basis.normalizedGrowth) < 1e-12);
+  assert.ok(Math.abs(generated[4] - basis.sustainableGrowth) < 1e-12);
 });
 
 test("apply all: only an explicit batch action makes the five cells identical", () => {
@@ -126,5 +127,124 @@ test("insufficient history keeps available actual margin and emits warning", () 
 test("a reporting-year gap is labelled CAGR rather than actual year-on-year growth", () => {
   const basis = getAssumptionBasis(company([year(2025, 100e8, .1), year(2023, 90e8, .09)]));
   assert.match(basis.growthSource, /2023–2025 年收入 CAGR/);
-  assert.match(basis.normalizedGrowthSource, /年化增速中位数/);
+  assert.match(basis.historicalGrowthSource, /年化增速中位数/);
+});
+
+function interim(reportDate: string, revenue: number, margin: number, ocf: number | null): OperatingPeriod {
+  return { reportDate, noticeDate: `${reportDate.slice(0, 4)}-08-25`, revenue, ebit: revenue * margin, ocf };
+}
+
+function recoveringCompany(latestInterimRevenue = 60e8): StockData {
+  const data = company(Array.from({ length: 5 }, (_, index) => year(2025 - index, 100e8 / .85 ** index, index === 0 ? -.008 : .03)));
+  data.latestReport = "2026-06-30";
+  data.operatingPeriods = [interim("2026-06-30", latestInterimRevenue, .01, 3e8),
+    interim("2025-06-30", 50e8, -.02, 2e8), interim("2024-06-30", (100e8 / .85) / 2, .03, 3e8),
+    interim("2023-06-30", (100e8 / .85 ** 2) / 2, .03, 4e8)];
+  return data;
+}
+
+test("negative historical median with positive latest TTM cannot dictate a negative base Y5", () => {
+  const data = recoveringCompany();
+  const basis = getAssumptionBasis(data), assumptions = suggestAssumptions(data);
+  assert.ok(Math.abs(basis.historicalGrowth! + .15) < 1e-12);
+  assert.ok(basis.trend.ttmGrowth! > 0);
+  assert.ok(basis.normalizedGrowth >= 0);
+  assert.ok(assumptions.years[4].growth >= 0);
+  assert.ok(Math.abs(assumptions.years[4].growth + .15) > .10);
+  assert.match(basis.growthSource, /2026H1.*FY2026/);
+});
+
+test("turnaround base grows from a negative interim-based Y1 toward sustainable growth", () => {
+  const data = recoveringCompany(45e8);
+  const basis = getAssumptionBasis(data), assumptions = suggestAssumptions(data);
+  assert.equal(basis.profile, "turnaround");
+  assert.equal(basis.revenueRegime, "recovery");
+  assert.ok(Math.abs(assumptions.years[0].growth + .10) < 1e-12);
+  assert.ok(assumptions.years[4].growth > 0);
+  assert.ok(assumptions.years.every((year, index) => index === 0 || year.growth >= assumptions.years[index - 1].growth));
+  // Revenue policy must not alter the existing loss-to-profitable margin path.
+  assert.ok(Math.abs(assumptions.years[0].margin + .008) < 1e-12);
+  assert.ok(Math.abs(assumptions.years[4].margin - .03) < 1e-12);
+});
+
+test("bull long-run growth exceeds base which exceeds bear, including recovery failure", () => {
+  const base = suggestAssumptions(recoveringCompany(45e8));
+  const bear = scenarioFrom(base, "pessimistic"), bull = scenarioFrom(base, "optimistic");
+  assert.ok(bull.years[4].growth > base.years[4].growth);
+  assert.ok(base.years[4].growth > bear.years[4].growth);
+  assert.ok(bear.years[4].growth < 0);
+  assert.ok(bear.terminalGrowth < 0);
+  assert.ok(bull.years[4].growth > 0);
+  assert.ok(bull.terminalGrowth > base.terminalGrowth);
+  assert.ok(bull.years[1].growth > base.years[1].growth);
+});
+
+function structuralCompany(): StockData {
+  const data = company(Array.from({ length: 5 }, (_, index) => ({
+    ...year(2025 - index, 100e8 / .8 ** index, -.08 + index * .02), ocf: (-5 + index * 4) * 1e8,
+  })));
+  data.latestReport = "2026-06-30";
+  data.operatingPeriods = [interim("2026-06-30", 35e8, -.12, -4e8),
+    interim("2025-06-30", 50e8, -.08, -1e8), interim("2024-06-30", 62.5e8, -.06, 2e8),
+    interim("2023-06-30", 78.125e8, -.04, 4e8)];
+  return data;
+}
+
+test("multiple confirmed structural-decline signals allow negative bear and base long-run growth", () => {
+  const data = structuralCompany(), basis = getAssumptionBasis(data), base = suggestAssumptions(data);
+  assert.equal(basis.structuralDecline.confirmed, true);
+  assert.equal(basis.revenueRegime, "structural-decline");
+  assert.ok(basis.trend.ttmGrowth! < -.10);
+  assert.ok(base.years[4].growth < 0);
+  assert.ok(base.terminalGrowth < 0);
+  assert.equal(base.years[4].growth, base.terminalGrowth);
+  const bear = scenarioFrom(base, "pessimistic"), bull = scenarioFrom(base, "optimistic");
+  assert.ok(bear.years[4].growth < base.years[4].growth);
+  assert.ok(bull.years[4].growth > base.years[4].growth);
+});
+
+test("missing or improving interim profitability does not qualify as structural decline", () => {
+  const missing = structuralCompany();
+  missing.operatingPeriods![0].ocf = null;
+  assert.equal(getAssumptionBasis(missing).structuralDecline.confirmed, false);
+  assert.ok(suggestAssumptions(missing).years[4].growth >= 0);
+  const annualMissing = structuralCompany();
+  annualMissing.years[0].ocfAvailable = false;
+  assert.equal(getAssumptionBasis(annualMissing).structuralDecline.confirmed, false);
+  const improving = structuralCompany();
+  improving.operatingPeriods![0].ebit = improving.operatingPeriods![0].revenue * .01;
+  assert.equal(getAssumptionBasis(improving).structuralDecline.confirmed, false);
+});
+
+test("Y1 seasonal FY estimate and YoY TTM growth use distinct matched denominators", () => {
+  const data = company([year(2025, 100e8, .1), year(2024, 120e8, .1), year(2023, 150e8, .1)]);
+  data.operatingPeriods = [interim("2026-06-30", 45e8, .1, 1e8), interim("2025-06-30", 40e8, .1, 1e8),
+    interim("2024-06-30", 60e8, .1, 1e8), interim("2023-06-30", 90e8, .1, 1e8)];
+  const trend = estimateRevenueTrend(data, -1 / 6, "2025 实际收入同比");
+  assert.equal(trend.seasonalShare, .5);
+  assert.equal(trend.estimatedFiscalRevenue, 90e8);
+  assert.ok(Math.abs(trend.nearTermGrowth + .10) < 1e-12);
+  assert.equal(trend.ttmRevenue, 105e8);
+  assert.equal(trend.priorTtmRevenue, 100e8);
+  assert.ok(Math.abs(trend.ttmGrowth! - .05) < 1e-12);
+});
+
+test("manual annual input remains additive to scenario differences, without overwriting base", () => {
+  const base = suggestAssumptions(recoveringCompany());
+  const originalBull = scenarioFrom(base, "optimistic");
+  base.years[2].growth += .07;
+  const editedBull = scenarioFrom(base, "optimistic");
+  assert.ok(Math.abs(editedBull.years[2].growth - originalBull.years[2].growth - .07) < 1e-12);
+  assert.equal(base.years[2].growth, base.revenueModel!.defaultPath[2] + .07);
+});
+
+test("interim extraction excludes not-yet-disclosed reports and preserves missing operating data", () => {
+  const periods = extractOperatingPeriods([
+    { REPORT_DATE: "2026-09-30", NOTICE_DATE: "2026-10-30", TOTAL_OPERATE_INCOME: 80e8 },
+    { REPORT_DATE: "2026-06-30", NOTICE_DATE: "2026-08-25", TOTAL_OPERATE_INCOME: 50e8 },
+  ], [], "2026-10-03");
+  assert.equal(periods.length, 1);
+  assert.equal(periods[0].reportDate, "2026-06-30");
+  assert.equal(periods[0].ebit, null);
+  assert.equal(periods[0].ocf, null);
 });
